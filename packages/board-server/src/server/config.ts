@@ -6,7 +6,7 @@
 
 import type { AllowFilterFunction } from "@breadboard-ai/types";
 
-export type StorageProvider = "firestore" | "in-memory";
+export type StorageProvider = "firestore" | "in-memory" | "sqlite";
 
 export interface ServerConfig {
   hostname: string;

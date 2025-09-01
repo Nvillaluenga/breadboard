@@ -7,23 +7,24 @@
 import cors from "cors";
 import express, { type Express, Router } from "express";
 
+import type { AllowFilterFunction } from "@breadboard-ai/types";
 import { getUserCredentials } from "./server/auth.js";
-import type { ServerConfig, StorageProvider } from "./server/config.js";
 import { serveBlobsAPI } from "./server/blobs/index.js";
 import { serveBoardsAPI } from "./server/boards/index.js";
+import { loadBoard } from "./server/boards/loader.js";
+import type { ServerConfig, StorageProvider } from "./server/config.js";
 import { serveHome } from "./server/home/index.js";
 import { serveInfoAPI } from "./server/info/index.js";
 import { serveMeAPI } from "./server/info/me.js";
 import { serveProxyAPI } from "./server/proxy/index.js";
-import { type BoardServerStore } from "./server/store.js";
-import { loadBoard } from "./server/boards/loader.js";
-import { InMemoryStorageProvider } from "./server/storage-providers/inmemory.js";
 import { FirestoreStorageProvider } from "./server/storage-providers/firestore.js";
-import type { AllowFilterFunction } from "@breadboard-ai/types";
+import { InMemoryStorageProvider } from "./server/storage-providers/inmemory.js";
+import { SQLiteStorageProvider } from "./server/storage-providers/sqlite.js";
+import { type BoardServerStore } from "./server/store.js";
 
-export type { ServerConfig, StorageProvider };
-export { SecretsProvider } from "./server/proxy/secrets.js";
 export { getUserCredentials, requireAuth } from "./server/auth.js";
+export { SecretsProvider } from "./server/proxy/secrets.js";
+export type { ServerConfig, StorageProvider };
 
 const DEFAULT_PORT = 3000;
 const DEFAULT_HOST = "localhost";
@@ -47,9 +48,13 @@ export function addMiddleware(server: Express, config: ServerConfig) {
 }
 
 function createStore(storageProvider: StorageProvider): BoardServerStore {
+  console.log(storageProvider)
   switch (storageProvider) {
     case "in-memory":
       return new InMemoryStorageProvider();
+    case "sqlite": {
+      return new SQLiteStorageProvider();
+    }
     case "firestore":
       return new FirestoreStorageProvider();
   }

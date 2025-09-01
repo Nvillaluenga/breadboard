@@ -8,65 +8,27 @@
  * work again
  */
 
-import Database from "better-sqlite3";
-import type { RunBoardStateStore } from "../types.js";
-import type { ServerInfo } from "../store.js";
-import { asPath, EXPIRATION_TIME_MS } from "../store.js";
 import type {
-  GraphDescriptor,
   ReanimationState,
 } from "@google-labs/breadboard";
+import { blank } from "@google-labs/breadboard";
+import Database from "better-sqlite3";
+import path from "path";
 import { v4 as uuidv4 } from "uuid";
+import type {
+  BoardServerStore,
+  ServerInfo,
+  StorageBoard,
+} from "../store.js";
+import { EXPIRATION_TIME_MS, InvalidRequestError } from "../store.js";
+import type { RunBoardStateStore } from "../types.js";
 
-export const INVITE_EXPIRATION_TIME_MS = 1000 * 60 * 60 * 24 * 4; // 4 days
-
-export type BoardListEntry = {
-  title: string;
-  description?: string;
-  path: string;
-  username: string;
-  readonly: boolean;
-  mine: boolean;
-  tags: string[];
-  thumbnail?: string;
-};
-
-export type CreateUserResult =
-  | { success: true; apiKey: string }
-  | { success: false; message: string };
-
-export type CreateInviteResult =
-  | {
-      success: true;
-      invite: string;
-    }
-  | {
-      success: false;
-      error: string;
-    };
-
-export type ListInviteResult =
-  | {
-      success: true;
-      invites: string[];
-    }
-  | {
-      success: false;
-      error: string;
-    };
-
-export type GetUserStoreResult =
-  | { success: true; store: string }
-  | { success: false; error: string };
-
-export type OperationResult =
-  | { success: true }
-  | { success: false; error: string };
-
-export class SQLiteStorageProvider implements RunBoardStateStore {
+export class SQLiteStorageProvider
+  implements BoardServerStore, RunBoardStateStore {
   private db: Database.Database;
 
-  constructor(dbPath: string) {
+  constructor() {
+    const dbPath = process.env.SQLITE_DB_PATH || path.resolve(process.cwd(), "board-server.db");
     this.db = new Database(dbPath);
 
     // Initialize tables
@@ -96,15 +58,6 @@ export class SQLiteStorageProvider implements RunBoardStateStore {
           graph TEXT,
           PRIMARY KEY (workspace_id, board_id),
           FOREIGN KEY (workspace_id) REFERENCES workspaces(id)
-        );
-  
-        CREATE TABLE IF NOT EXISTS invites (
-          workspace_id TEXT,
-          board_id TEXT,
-          invite TEXT,
-          expire_at INTEGER,
-          PRIMARY KEY (workspace_id, board_id, invite),
-          FOREIGN KEY (workspace_id, board_id) REFERENCES boards(workspace_id, board_id)
         );
         
         CREATE TABLE IF NOT EXISTS configuration (
@@ -154,7 +107,7 @@ export class SQLiteStorageProvider implements RunBoardStateStore {
     return state;
   }
 
-  async getServerInfo(): Promise<ServerInfo | undefined> {
+  async getServerInfo(): Promise<ServerInfo | null> {
     const stmt = this.db.prepare(`
         SELECT value FROM configuration
         WHERE key = ?
@@ -162,353 +115,183 @@ export class SQLiteStorageProvider implements RunBoardStateStore {
 
     const row: any = stmt.get("metadata");
     if (!row) {
-      return undefined;
+      return null;
     }
 
     try {
       return JSON.parse(row.value);
     } catch (error) {
       console.error("Error parsing server info:", error);
-      return undefined;
+      return null;
     }
   }
 
-  async getUserStore(userKey: string | null): Promise<GetUserStoreResult> {
-    if (!userKey) {
-      return { success: false, error: "No user key supplied" };
-    }
+  async findUserIdByApiKey(apiKey: string): Promise<string> {
     const stmt = this.db.prepare(`
         SELECT id FROM users
         WHERE api_key = ?
       `);
-    const row: any = stmt.get(userKey);
+    const row: any = stmt.get(apiKey);
+    return row?.id ?? "";
+  }
+
+  async #getBoard(
+    name: string,
+    owner?: string
+  ): Promise<StorageBoard | null> {
+    let query = `SELECT workspace_id, board_id, title, tags, graph FROM boards WHERE board_id = ?`;
+    const params: (string | number)[] = [name];
+
+    if (owner) {
+      query += ` AND workspace_id = ?`;
+      params.push(owner);
+    }
+
+    const stmt = this.db.prepare(query);
+    const row: any = stmt.get(...params);
+
     if (!row) {
-      return { success: false, error: "User not found" };
+      return null;
     }
-    return { success: true, store: row.id };
+
+    return {
+      name: row.board_id,
+      owner: row.workspace_id,
+      displayName: row.title,
+      description: "", // Not stored
+      tags: row.tags ? row.tags.split(",") : [],
+      thumbnail: "", // Not stored
+      graph: row.graph ? JSON.parse(row.graph) : blank(),
+    };
   }
 
-  async list(userKey: string | null): Promise<BoardListEntry[]> {
-    const userStoreResult = await this.getUserStore(userKey);
-    const userStore = userStoreResult.success ? userStoreResult.store : null;
+  async loadBoard({
+    name,
+    owner,
+    requestingUserId = "",
+  }: {
+    name: string;
+    owner?: string;
+    requestingUserId?: string;
+  }): Promise<StorageBoard | null> {
+    const board = await this.#getBoard(name, owner);
 
-    const allStoresStmt = this.db.prepare(`
-        SELECT id FROM workspaces
-      `);
-    const allStores: any[] = allStoresStmt.all();
-
-    const boards: BoardListEntry[] = [];
-    for (const store of allStores) {
-      const docsStmt = this.db.prepare(`
-          SELECT board_id, title, tags FROM boards
-          WHERE workspace_id = ?
-        `);
-      const docs: any[] = docsStmt.all(store.id);
-
-      for (const doc of docs) {
-        const path = `${store.id}/${doc.board_id}`;
-        const title = doc.title || path;
-        const tags = (doc.tags as string[]) || [];
-        const published = tags.includes("published");
-        const readonly = userStore !== store.id;
-        const mine = userStore === store.id;
-        const username = store.id;
-        if (!published && !mine) {
-          continue;
-        }
-        boards.push({ title, path, username, readonly, mine, tags });
-      }
+    if (!board) {
+      return null;
     }
-    return boards;
+
+    const mine = requestingUserId === board.owner;
+    if (!mine && board.tags.includes("private")) {
+      return null;
+    }
+
+    return board;
   }
 
-  async get(userStore: string, boardName: string): Promise<string> {
-    // Prepare and execute the SQL query to get the board details
+  async listBoards(userId: string): Promise<StorageBoard[]> {
+    const query = `
+      SELECT workspace_id, board_id, title, tags, graph 
+      FROM boards 
+      WHERE workspace_id = ? OR tags LIKE '%published%'`;
+    const stmt = this.db.prepare(query);
+    const rows: any[] = stmt.all(userId);
+
+    return rows.map((row) => ({
+      name: row.board_id,
+      owner: row.workspace_id,
+      displayName: row.title,
+      description: "",
+      tags: row.tags ? row.tags.split(",") : [],
+      thumbnail: "",
+      graph: row.graph ? JSON.parse(row.graph) : blank(),
+    }));
+  }
+
+  async createBoard(userId: string, name: string): Promise<void> {
+    const board = await this.#getBoard(name, userId);
+    if (board) {
+      throw new InvalidRequestError(`Board ${name} already exists`);
+    }
+
     const stmt = this.db.prepare(`
-        SELECT graph FROM boards
+        INSERT INTO boards (workspace_id, board_id, title, tags, graph)
+        VALUES (?, ?, ?, ?, ?)
+      `);
+    stmt.run(userId, name, name, "", JSON.stringify(blank()));
+  }
+
+  async updateBoard(board: StorageBoard): Promise<void> {
+    const stmt = this.db.prepare(`
+        UPDATE boards
+        SET title = ?, tags = ?, graph = ?
         WHERE workspace_id = ? AND board_id = ?
       `);
-    const row: any = stmt.get(userStore, boardName);
-
-    // Return the 'graph' column data if it exists, or undefined if not found
-    return row.graph;
+    stmt.run(
+      board.displayName,
+      board.tags.join(","),
+      JSON.stringify(board.graph),
+      board.owner,
+      board.name
+    );
   }
 
-  async update(
-    username: string,
-    boardName: string,
-    graph: GraphDescriptor
-  ): Promise<OperationResult> {
-    const { title: maybeTitle, metadata } = graph;
-    const tags = metadata?.tags || [];
-    const title = maybeTitle || boardName;
+  async upsertBoard(board: Readonly<StorageBoard>): Promise<StorageBoard> {
+    const stmt = this.db.prepare(`
+      INSERT INTO boards (workspace_id, board_id, title, tags, graph)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(workspace_id, board_id)
+      DO UPDATE SET title = excluded.title, tags = excluded.tags, graph = excluded.graph
+    `);
 
-    // Convert tags array to a comma-separated string for storage
-    const tagsString = tags.join(",");
+    stmt.run(
+      board.owner,
+      board.name,
+      board.displayName,
+      board.tags.join(","),
+      JSON.stringify(board.graph)
+    );
 
-    try {
-      const stmt = this.db.prepare(`
-          INSERT INTO boards (workspace_id, board_id, title, tags, graph)
-          VALUES (?, ?, ?, ?, ?)
-          ON CONFLICT(workspace_id, board_id)
-          DO UPDATE SET title = excluded.title, tags = excluded.tags, graph = excluded.graph
-        `);
-      stmt.run(username, boardName, title, tagsString, JSON.stringify(graph));
-
-      return { success: true };
-    } catch (error) {
-      console.error("Error updating board:", error);
-      return { success: false, error: "Update failed" };
+    const newBoard = await this.#getBoard(board.name, board.owner);
+    if (!newBoard) {
+      throw new Error("Failed to upsert board");
     }
+    return newBoard;
   }
 
-  async create(
-    userKey: string,
-    name: string,
-    dryRun = false
-  ): Promise<{
-    success: boolean;
-    path: string | undefined;
-    error: string | undefined;
-  }> {
-    const userStoreResult = await this.getUserStore(userKey);
-    if (!userStoreResult.success) {
-      return { success: false, path: undefined, error: userStoreResult.error };
-    }
-    const userStore = userStoreResult.store!;
-
-    // The format for finding the unique name is {name}-copy[-number].
-    let proposal = sanitize(name);
-    let copyNumber = 0;
-
-    // Check for existing board names
-    while (true) {
-      const stmt = this.db.prepare(
-        "SELECT 1 FROM boards WHERE workspace_id = ? AND board_id = ?"
-      );
-      const exists = stmt.get(userStore, proposal);
-
-      if (!exists) {
-        break;
-      }
-
-      if (copyNumber === 0) {
-        proposal = `${proposal}-copy`;
-      } else if (copyNumber === 1) {
-        proposal = `${proposal}-${copyNumber + 1}`;
-      } else {
-        proposal = proposal.slice(0, -2); // Remove last "-number"
-        proposal = `${proposal}-${copyNumber + 1}`;
-      }
-
-      copyNumber++;
-    }
-
-    if (!dryRun) {
-      // Create a blank board with the proposed name
-      const stmt = this.db.prepare(`
-          INSERT INTO boards (workspace_id, board_id, title, tags, graph)
-          VALUES (?, ?, ?, ?, ?)
-        `);
-      stmt.run(userStore, proposal, proposal, "", JSON.stringify({})); // Empty title, tags, and graph
-    }
-
-    const path = asPath(userStore, `${proposal}.bgl.json`);
-    return { success: true, path, error: undefined };
-  }
-
-  async delete(userStore: string, path: string): Promise<OperationResult> {
-    const { userStore: pathUserStore, boardName } = asInfo(path);
-
-    // Check authorization
-    if (pathUserStore !== userStore) {
-      return { success: false, error: "Unauthorized" };
-    }
-
-    // Delete the board
+  async deleteBoard(userId: string, boardName: string): Promise<void> {
     const stmt = this.db.prepare(`
         DELETE FROM boards
         WHERE workspace_id = ? AND board_id = ?
       `);
-    const result = stmt.run(userStore, boardName);
-
-    // Check if the deletion was successful
-    if (result.changes > 0) {
-      return { success: true };
-    } else {
-      return { success: false, error: "Board not found" };
-    }
+    stmt.run(userId, boardName);
   }
 
-  async findInvite(
-    userStore: string,
-    boardName: string,
-    invite: string
-  ): Promise<{ success: boolean; error?: string }> {
-    // Prepare and execute SQL query
-    const stmt = this.db.prepare(`
-        SELECT 1
-        FROM invites
-        WHERE workspace_id = ? AND board_id = ? AND invite = ?
-      `);
-    const row: any = stmt.get(userStore, boardName, invite);
-
-    // Check if invite exists
-    if (row) {
-      return { success: true };
-    } else {
-      return { success: false, error: "Board or invite not found" };
-    }
-  }
-
-  async createInvite(
-    userStore: string,
-    path: string
-  ): Promise<CreateInviteResult> {
-    const { userStore: pathUserStore, boardName } = asInfo(path);
-    if (pathUserStore !== userStore) {
-      return {
-        success: false,
-        error: "This user can't create invite for this board.",
-      };
-    }
-
-    const invite = Math.random().toString(36).slice(2, 10);
-    const expireAt = Date.now() + INVITE_EXPIRATION_TIME_MS;
-
-    // Check if invite already exists
-    const existingInvite = await this.findInvite(userStore, boardName!, invite);
-
-    if (existingInvite.success) {
-      return { success: false, error: "Invite already exists." };
-    }
-
-    // Insert new invite
-    const stmt = this.db.prepare(`
-        INSERT INTO invites (workspace_id, board_id, invite, expire_at)
-        VALUES (?, ?, ?, ?)
-      `);
+  async createUser(username: string, apiKey: string): Promise<void> {
     try {
-      stmt.run(userStore, boardName, invite, expireAt);
-      return { success: true, invite };
-    } catch (error) {
-      return { success: false, error: "Failed to create invite." };
-    }
-  }
-
-  async deleteInvite(
-    userStore: string,
-    path: string,
-    invite: string
-  ): Promise<OperationResult> {
-    const { userStore: pathUserStore, boardName } = asInfo(path);
-    if (pathUserStore !== userStore) {
-      return {
-        success: false,
-        error: "This user can't delete invite for this board.",
-      };
-    }
-
-    const stmt = this.db.prepare(`
-        DELETE FROM invites
-        WHERE workspace_id = ? AND board_id = ? AND invite = ?
-      `);
-
-    try {
-      const result = stmt.run(userStore, boardName, invite);
-      // Check if any rows were affected
-      if (result.changes === 0) {
-        return {
-          success: false,
-          error: "Invite not found or already deleted.",
-        };
+      console.log("Creating user")
+      // Check if the user already exists
+      const checkStmt = this.db.prepare("SELECT api_key FROM users WHERE id = ?");
+      const existingUser = checkStmt.get(username);
+      console.log(existingUser)
+      if (existingUser) {
+        throw new Error(`Account ${username} already exists`);
       }
-      return { success: true };
-    } catch (error) {
-      return { success: false, error: "Failed to delete invite." };
+
+      // Insert new user
+      const userInsertStmt = this.db.prepare(
+        "INSERT INTO users (id, api_key) VALUES (?, ?)"
+      );
+      userInsertStmt.run(username, apiKey);
+
+      // Insert workspace
+      const wsInsertStmt = this.db.prepare(
+        "INSERT INTO workspaces (id) VALUES (?)"
+      );
+      const result = wsInsertStmt.run(username);
+      console.log(`Inserted ${result.changes} rows`)
+    } catch (error: any) {
+      console.error(error);
+      throw error;
     }
-  }
-
-  async listInvites(
-    userStore: string,
-    path: string
-  ): Promise<ListInviteResult> {
-    const { userStore: pathUserStore, boardName } = asInfo(path);
-    if (pathUserStore !== userStore) {
-      return {
-        success: false,
-        error: "This user can't list invites for this board.",
-      };
-    }
-
-    const stmt = this.db.prepare(`
-        SELECT invite FROM invites
-        WHERE workspace_id = ? AND board_id = ?
-      `);
-
-    try {
-      const rows: any[] = stmt.all(userStore, boardName);
-      const invites = rows.map((row) => row.invite);
-      return { success: true, invites };
-    } catch (error) {
-      return { success: false, error: "Failed to list invites." };
-    }
-  }
-
-  async createUser(
-    username: string,
-    apiKey: string
-  ): Promise<CreateUserResult> {
-    return new Promise((resolve) => {
-      try {
-        // Check if the user already exists
-        const checkStmt = this.db.prepare(
-          "SELECT api_key FROM users WHERE id = ?"
-        );
-        const existingUser = checkStmt.get(username);
-
-        if (existingUser) {
-          resolve({
-            success: false,
-            message: `Account ${username} already exists with API key:\n${existingUser}`,
-          });
-          return;
-        }
-
-        // Insert new user
-        const userInsertStmt = this.db.prepare(
-          "INSERT INTO users (id, api_key) VALUES (?, ?)"
-        );
-        userInsertStmt.run(username, apiKey);
-
-        // Insert workspace
-        const wsInsertStmt = this.db.prepare(
-          "INSERT INTO workspaces (id) VALUES (?)"
-        );
-        wsInsertStmt.run(username);
-
-        resolve({ success: true, apiKey });
-      } catch (error: any) {
-        resolve({ success: false, message: error.message });
-      }
-    });
   }
 }
-
-const sanitize = (name: string) => {
-  if (name.endsWith(".bgl.json")) {
-    name = name.slice(0, -9);
-  } else if (name.endsWith(".json")) {
-    name = name.slice(0, -5);
-  }
-  name = name.replace(/[^a-zA-Z0-9]/g, "-");
-  return name;
-};
-
-const asInfo = (path: string) => {
-  const [userStore, boardName] = path.split("/");
-  if (!userStore || userStore[0] !== "@") {
-    return {};
-  }
-  return { userStore: userStore.slice(1), boardName };
-};

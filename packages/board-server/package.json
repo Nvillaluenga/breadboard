@@ -20,7 +20,7 @@
     "build:docker": "docker build --build-context breadboard=../../ -t board-server .",
     "deploy": "npm run build && gcloud app deploy",
     "deploy:gcr": "npm run build && gcloud run deploy --source .",
-    "add": "tsx scripts/create-account.ts",
+    "add": "tsx --env-file=.env.development scripts/create-account.ts",
     "serve": "wireit",
     "dev": "npm run dev:nowatch --watch",
     "dev:nowatch": "wireit",
